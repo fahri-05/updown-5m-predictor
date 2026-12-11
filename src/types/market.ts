@@ -23,6 +23,10 @@ export interface ExchangeHealth {
   lastMessageTimestampMs: number | null;
   lastSuccessfulConnectionMs: number | null;
   reconnectCount: number;
+  /** Timestamp of the most recent valid data event (excludes keepalives/notices). */
+  lastDataTimestampMs?: number | null;
+  /** Number of consecutive connections that ended with zero data frames. */
+  consecutiveZeroDataConnections?: number;
 }
 
 /** A single normalized BTC market event recorded to data/raw/btc/*.jsonl */

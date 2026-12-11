@@ -25,8 +25,17 @@ export interface ReconnectingSocketOptions {
   healthCheckIntervalMs: number;
   /** Called after every successful (re)connect — resubscribe here. */
   onOpen?: () => void;
-  onMessage?: (data: string, receivedTimestampMs: number) => void;
-  onClose?: (code: number, reason: string) => void;
+  /**
+   * Called on every text message. May return `true` to mark the frame as a
+   * valid data frame (alternatively call `recordDataFrame()`).
+   */
+  onMessage?: (data: string, receivedTimestampMs: number) => void | boolean;
+  /**
+   * Called on close. Return `false` to stop reconnecting, `{ delayMs }` to
+   * schedule a single reconnect with a custom delay, or `undefined`/`true` for
+   * standard exponential backoff.
+   */
+  onClose?: (code: number, reason: string) => void | boolean | { delayMs: number };
   onStale?: () => void;
   /** Returns the text frame to send as an application heartbeat (e.g. "PING"). */
   pingMessage?: () => string | null;
@@ -34,6 +43,11 @@ export interface ReconnectingSocketOptions {
   pingIntervalMs?: number;
   /** Optional on-error diagnostics hook (non-fatal). */
   onError?: (err: Error) => void;
+  /**
+   * Consecutive zero-data-frame connections before logging an error once
+   * (default 3; set 0 to disable).
+   */
+  zeroDataEscalationThreshold?: number;
 }
 
 export class ReconnectingSocket {
@@ -46,6 +60,10 @@ export class ReconnectingSocket {
   private reconnectCount = 0;
   private lastMessageTimestampMs: number | null = null;
   private lastSuccessfulConnectionMs: number | null = null;
+  private lastDataTimestampMs: number | null = null;
+  private dataFramesThisConnection = 0;
+  private consecutiveZeroDataConnections = 0;
+  private zeroDataErrorLogged = false;
   private status: ConnectionStatus = "idle";
   private openWaiters: Array<() => void> = [];
 
@@ -58,7 +76,17 @@ export class ReconnectingSocket {
       lastMessageTimestampMs: this.lastMessageTimestampMs,
       lastSuccessfulConnectionMs: this.lastSuccessfulConnectionMs,
       reconnectCount: this.reconnectCount,
+      lastDataTimestampMs: this.lastDataTimestampMs,
+      consecutiveZeroDataConnections: this.consecutiveZeroDataConnections,
     };
+  }
+
+  /** Marks that a valid data frame (not just keepalive/notice) was received. */
+  recordDataFrame(tsMs: number = nowMs()): void {
+    this.dataFramesThisConnection += 1;
+    this.consecutiveZeroDataConnections = 0;
+    this.zeroDataErrorLogged = false;
+    this.lastDataTimestampMs = tsMs;
   }
 
   get isOpen(): boolean {
@@ -95,6 +123,9 @@ export class ReconnectingSocket {
       return this.whenOpen();
     }
     this.attempt = 0;
+    this.dataFramesThisConnection = 0;
+    this.consecutiveZeroDataConnections = 0;
+    this.zeroDataErrorLogged = false;
     this.openSocket();
     await this.whenOpen();
   }
@@ -153,6 +184,7 @@ export class ReconnectingSocket {
 
   private openSocket(): void {
     if (this.stopRequested) return;
+    this.dataFramesThisConnection = 0;
     this.status = "connecting";
     this.opts.logger.debug(`connecting to ${this.opts.url}`);
     let ws: WebSocket;
@@ -160,6 +192,7 @@ export class ReconnectingSocket {
       ws = new WebSocket(this.opts.url, { handshakeTimeout: 10_000 });
     } catch (err) {
       this.opts.logger.error(`failed to construct WebSocket: ${String(err)}`);
+      this.recordConnectionEnded();
       this.scheduleReconnect();
       return;
     }
@@ -172,6 +205,10 @@ export class ReconnectingSocket {
     ws.on("message", (data: RawData) => {
       if (this.ws !== ws) return; // stale socket — ignore
       this.handleMessage(data);
+    });
+    ws.on("ping", () => {
+      if (this.ws !== ws) return;
+      this.lastMessageTimestampMs = nowMs();
     });
     ws.on("error", (err) => {
       if (this.ws !== ws) return;
@@ -201,7 +238,9 @@ export class ReconnectingSocket {
 private handleMessage(data: RawData): void {
     this.lastMessageTimestampMs = nowMs();
     const text = data.toString();
-    this.opts.onMessage?.(text, this.lastMessageTimestampMs);
+    if (this.opts.onMessage?.(text, this.lastMessageTimestampMs) === true) {
+      this.recordDataFrame(this.lastMessageTimestampMs);
+    }
   }
 
   private handleClose(code: number, reason: string): void {
@@ -209,22 +248,50 @@ private handleMessage(data: RawData): void {
     this.ws = null;
     this.clearTimers();
     this.status = "closed";
-    this.opts.onClose?.(code, reason);
-    if (!this.stopRequested) this.scheduleReconnect();
+    const directive = this.opts.onClose?.(code, reason);
+    if (directive === false) {
+      this.stopRequested = true;
+      return;
+    }
+    if (!this.stopRequested) {
+      this.recordConnectionEnded();
+      const overrideDelay =
+        typeof directive === "object" && directive !== null ? directive.delayMs : undefined;
+      this.scheduleReconnect(overrideDelay);
+    }
   }
 
-  private scheduleReconnect(): void {
+  private recordConnectionEnded(): void {
+    if (this.dataFramesThisConnection > 0) return;
+    this.consecutiveZeroDataConnections += 1;
+    const threshold = this.opts.zeroDataEscalationThreshold ?? 3;
+    if (
+      threshold > 0 &&
+      this.consecutiveZeroDataConnections >= threshold &&
+      !this.zeroDataErrorLogged
+    ) {
+      this.zeroDataErrorLogged = true;
+      this.opts.logger.error(
+        `${this.opts.url} delivered zero data frames across ${this.consecutiveZeroDataConnections} consecutive connections`,
+      );
+    }
+  }
+
+  private scheduleReconnect(overrideDelayMs?: number): void {
     if (this.stopRequested) return;
     if (this.reconnectTimer) return; // already scheduled — prevents duplicate timers
     this.attempt += 1;
     this.reconnectCount += 1;
-    const delay = exponentialBackoff(
-      this.attempt - 1,
-      {
-        initialDelayMs: this.opts.reconnectInitialDelayMs,
-        maxDelayMs: this.opts.reconnectMaxDelayMs,
-      },
-    );
+    const delay =
+      overrideDelayMs !== undefined
+        ? Math.max(0, overrideDelayMs)
+        : exponentialBackoff(
+            this.attempt - 1,
+            {
+              initialDelayMs: this.opts.reconnectInitialDelayMs,
+              maxDelayMs: this.opts.reconnectMaxDelayMs,
+            },
+          );
     this.status = "reconnecting";
     this.opts.logger.info(
       `reconnecting to ${this.opts.url} in ${delay}ms (attempt ${this.attempt})`,
@@ -255,12 +322,16 @@ private handleMessage(data: RawData): void {
     this.healthTimer = setInterval(() => {
       if (this.stopRequested) return;
       if (this.status !== "open") return;
-      const last = this.lastMessageTimestampMs;
-      if (last !== null && nowMs() - last > this.opts.staleTimeoutMs) {
+      const lastActivity =
+        this.lastMessageTimestampMs !== null || this.lastSuccessfulConnectionMs !== null
+          ? Math.max(this.lastMessageTimestampMs ?? 0, this.lastSuccessfulConnectionMs ?? 0)
+          : null;
+      if (lastActivity !== null && nowMs() - lastActivity > this.opts.staleTimeoutMs) {
         this.opts.logger.warn(
-          `stale connection detected (no message for ${nowMs() - last}ms)`,
+          `stale connection detected (no message for ${nowMs() - lastActivity}ms)`,
         );
         this.opts.onStale?.();
+        this.recordConnectionEnded();
         this.forceClose();
         this.scheduleReconnect();
       }

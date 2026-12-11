@@ -40,8 +40,9 @@
 
 - **Multi-source real-time streaming**
   - **Binance WebSocket**: BTCUSDT trade ticks and `bookTicker` order book updates.
-  - **Chainlink RTDS**: the Chainlink BTC/USD reference stream, received via the
-    Polymarket RTDS WebSocket (the reference used for Polymarket market resolution).
+  - **Chainlink (PolyBolt)**: the Chainlink BTC/USD reference stream, received via
+    Polymarket's PolyBolt WebSocket (the reference used for Polymarket market
+    resolution; optional and requires Polymarket CLOB API credentials).
   - **Polymarket CLOB**: order book depth, quote changes, and last trade price for
     the UP and DOWN outcome tokens.
 - **Automatic market discovery and rollover**
@@ -73,6 +74,11 @@ The raw feeds collected by this pipeline are published daily on Hugging Face:
 The Hugging Face dataset contains the **raw feeds only**. The synchronized 250 ms
 snapshots and engineered features are built locally with `npm run dataset:build`.
 
+> [!NOTE]
+> Chainlink columns in the published data are empty for the period when Polymarket
+> retired legacy RTDS price topics and the Chainlink feed was down prior to the
+> PolyBolt migration.
+
 ---
 
 ## 🏛️ System Architecture
@@ -81,7 +87,7 @@ snapshots and engineered features are built locally with `npm run dataset:build`
 flowchart TD
     subgraph Data Feeds
         B[Binance WS<br/>BTCUSDT Trades & Book]
-        CL[Chainlink RTDS WS<br/>BTC/USD Reference Stream]
+        CL[Chainlink PolyBolt WS<br/>BTC/USD Reference Stream]
         PM[Polymarket CLOB WS<br/>UP & DOWN Order Books]
         GA[Polymarket Gamma API<br/>Market Auto-Discovery]
     end
@@ -196,8 +202,20 @@ npm install
 cp .env.example .env
 ```
 
-All WebSocket and REST endpoints used are public. **No API key or secret is required.**
-The defaults work out of the box.
+Binance and Polymarket CLOB/Gamma endpoints are public and work out of the box.
+The optional **Chainlink** reference feed (via PolyBolt, `wss://ws-live-v2.polymarket.com/ws`)
+requires both Polymarket CLOB API credentials (derived via L1 wallet signature; see
+Polymarket's API Authentication docs) and a Chainlink Data Streams API key
+("Username" from `https://app.chain.link/`) in `.env`:
+
+- `POLYMARKET_API_KEY`
+- `POLYMARKET_API_SECRET`
+- `POLYMARKET_API_PASSPHRASE`
+- `CHAINLINK_API_KEY`
+
+If those credentials are omitted, the collector logs a warning, skips the Chainlink
+feed without looping reconnects, and continues collecting Binance + Polymarket CLOB data.
+Never commit `.env` to git.
 
 ---
 
@@ -208,6 +226,7 @@ The defaults work out of the box.
 | `npm run dev` | Run the live data collector |
 | `npm run validate` | Validate JSON format and timestamp consistency of JSONL data |
 | `npm run dataset:build` | Build `dataset.csv` and `dataset.jsonl` from snapshots |
+| `npm run auth:clob` | Create/derive Polymarket CLOB `apiKey`, `secret`, `passphrase` from a wallet |
 | `npm test` | Run unit tests (Vitest) |
 | `npm run typecheck` | TypeScript type check (`tsc --noEmit`) |
 | `npm run lint` | Lint with ESLint |
@@ -295,8 +314,8 @@ incomplete windows).
   highly competitive.
 - **No warranty.** Code and data are provided "as is". Collection gaps, duplicated or
   malformed records, and schema changes can occur.
-- **Third-party sources.** The collector reads public endpoints of Polymarket, Binance,
-  and Chainlink (via Polymarket RTDS). This project is not affiliated with them. You are
+- **Third-party sources.** The collector reads endpoints of Polymarket, Binance,
+  and Chainlink (via Polymarket PolyBolt). This project is not affiliated with them. You are
   responsible for complying with their terms of service and with the laws of your
   jurisdiction, including any restrictions on accessing or using Polymarket.
 

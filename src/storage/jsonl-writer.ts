@@ -33,6 +33,8 @@ export class BufferedJsonlWriter implements JsonlWriter {
   private stream: WriteStream | null = null;
   private currentPathValue: string | null = null;
   private currentKey: string | null = null;
+  /** Path of the file the open stream is actually writing to (not the announced one). */
+  private openKey: string | null = null;
   private queue: Array<{ line: string; key: string }> = [];
   private drainPromise: Promise<void> = Promise.resolve();
   private closed = false;
@@ -92,6 +94,7 @@ export class BufferedJsonlWriter implements JsonlWriter {
     await new Promise<void>((resolve) => {
       const s = this.stream;
       this.stream = null;
+      this.openKey = null;
       this.currentPathValue = null;
       this.currentKey = null;
       if (s) {
@@ -139,7 +142,7 @@ export class BufferedJsonlWriter implements JsonlWriter {
   }
 
   private async ensureStream(key: string): Promise<void> {
-    if (this.stream && this.currentKey === key && this.currentPathValue === key) return;
+    if (this.stream && this.openKey === key) return;
     // Rotate: close the old stream before opening the new file.
     if (this.stream) {
       await new Promise<void>((resolve) => {
@@ -150,6 +153,7 @@ export class BufferedJsonlWriter implements JsonlWriter {
         s.once("close", () => clearTimeout(t));
       });
       this.stream = null;
+      this.openKey = null;
       this.currentKey = null;
       this.currentPathValue = null;
     }
@@ -163,6 +167,7 @@ export class BufferedJsonlWriter implements JsonlWriter {
       stream.once("error", (err: Error) => reject(err));
     });
     this.stream = stream;
+    this.openKey = key;
     this.currentKey = key;
     this.currentPathValue = key;
     this.logger.debug(`rotated ${this.category} writer to ${key}`);

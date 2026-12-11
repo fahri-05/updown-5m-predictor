@@ -73,6 +73,7 @@ export class BinanceFeed implements BtcFeed {
   }
 
   private emit(event: BtcMarketEvent): void {
+    this.socket.recordDataFrame(event.receivedTimestampMs);
     for (const listener of this.listeners) listener(event);
   }
 

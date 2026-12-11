@@ -1,6 +1,7 @@
 /**
  * Typed configuration loaded from environment variables (.env).
- * Public endpoints require no authentication — no API keys are invented.
+ * Public market endpoints require no authentication; the optional Chainlink
+ * reference feed via PolyBolt requires Polymarket CLOB API credentials.
  */
 
 import "dotenv/config";
@@ -34,6 +35,11 @@ export interface AppConfig {
   gammaBaseUrl: string;
   polymarketWsUrl: string;
   polymarketRtdsUrl: string;
+  polyboltWsUrl: string;
+  polymarketApiKey?: string;
+  polymarketApiSecret?: string;
+  polymarketApiPassphrase?: string;
+  chainlinkApiKey?: string;
   binanceWsUrl: string;
   binanceSymbol: string;
 
@@ -88,6 +94,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     gammaBaseUrl: str(env, "GAMMA_BASE_URL", "https://gamma-api.polymarket.com"),
     polymarketWsUrl: str(env, "POLYMARKET_WS_URL", "wss://ws-subscriptions-clob.polymarket.com/ws/market"),
     polymarketRtdsUrl: str(env, "POLYMARKET_RTDS_URL", "wss://ws-live-data.polymarket.com"),
+    polyboltWsUrl: str(env, "POLYBOLT_WS_URL", "wss://ws-live-v2.polymarket.com/ws"),
+    polymarketApiKey: env.POLYMARKET_API_KEY?.trim() || undefined,
+    polymarketApiSecret: env.POLYMARKET_API_SECRET?.trim() || undefined,
+    polymarketApiPassphrase: env.POLYMARKET_API_PASSPHRASE?.trim() || undefined,
+    chainlinkApiKey: env.CHAINLINK_API_KEY?.trim() || undefined,
     binanceWsUrl: str(env, "BINANCE_WS_URL", "wss://stream.binance.com:9443/stream?streams=btcusdt@trade/btcusdt@bookTicker"),
     binanceSymbol: str(env, "BINANCE_SYMBOL", "BTCUSDT"),
 

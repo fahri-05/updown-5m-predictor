@@ -42,13 +42,33 @@ export class Stats {
       `market=${this.deps.getMarketSlug() ?? "none"}`,
       `secRemaining=${snap.market.secondsRemaining ?? "?"}`,
       `btc=${snap.btc.price ?? "?"}`,
-      `chainlink=${snap.btc.chainlinkPrice ?? "?"}`,
+      `chainlink=${formatChainlinkValue(snap.btc.chainlinkPrice, health.chainlink)}`,
       `upMid=${snap.polymarket.up.mid ?? "?"}`,
       `downMid=${snap.polymarket.down.mid ?? "?"}`,
     ];
     for (const [name, h] of Object.entries(health)) {
-      parts.push(`${name}=${h.status}(reconnects:${h.reconnectCount})`);
+      const emptyConns = h.consecutiveZeroDataConnections ?? 0;
+      const suffix =
+        emptyConns > 0
+          ? `,empty:${emptyConns}`
+          : h.status === "open" && h.lastDataTimestampMs === null
+            ? ",no-data"
+            : "";
+      parts.push(`${name}=${h.status}(reconnects:${h.reconnectCount}${suffix})`);
     }
     this.deps.logger.info(`stats ${parts.join(" ")}`);
   }
+}
+
+function formatChainlinkValue(
+  price: number | undefined,
+  health: ExchangeHealth | undefined,
+): string {
+  if (price !== undefined) return String(price);
+  if (!health) return "?";
+  const emptyConns = health.consecutiveZeroDataConnections ?? 0;
+  if (emptyConns > 0) {
+    return `broken(${health.status},empty:${emptyConns})`;
+  }
+  return `${health.status}(no-data)`;
 }

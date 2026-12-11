@@ -153,6 +153,7 @@ export class PolymarketFeed {
   }
 
   private emit(event: PolymarketMarketEvent): void {
+    this.socket.recordDataFrame(event.receivedTimestampMs);
     for (const listener of this.listeners) listener(event);
   }
 

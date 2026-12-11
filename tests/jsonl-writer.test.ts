@@ -90,4 +90,25 @@ describe("JSONL writer", () => {
     await w.close();
     await rm(dir, { recursive: true, force: true });
   });
+
+  it("writes next-hour records to the next hour's file even when the queue was drained at the boundary", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nn-pm-"));
+    const w = new BufferedJsonlWriter(dir, "btc", logger);
+    const t16 = Date.UTC(2026, 11, 10, 16, 59, 59, 900);
+    const t17 = Date.UTC(2026, 11, 10, 17, 0, 0, 100);
+    await w.append({ n: 1 }, t16);
+    await w.flush(); // queue is empty when the first next-hour record arrives
+    await w.append({ n: 2 }, t17);
+    await w.append({ n: 3 }, t17 + 1);
+    await w.flush();
+    await w.close();
+
+    const lines = async (f: string) =>
+      (await readFile(join(dir, "btc", "2026-12-10", f), "utf8"))
+        .split("\n")
+        .filter((l) => l.trim() !== "");
+    expect(await lines("16.jsonl")).toHaveLength(1);
+    expect(await lines("17.jsonl")).toHaveLength(2);
+    await rm(dir, { recursive: true, force: true });
+  });
 });

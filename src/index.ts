@@ -15,7 +15,7 @@ import { createLogger } from "./utils/logger.js";
 import { BufferedJsonlWriter } from "./storage/jsonl-writer.js";
 import { ErrorWriter } from "./storage/error-writer.js";
 import { BinanceFeed } from "./collectors/btc/binance-feed.js";
-import { ChainlinkFeed } from "./collectors/btc/chainlink-feed.js";
+import { PolyBoltPriceFeed } from "./collectors/btc/polybolt-price-feed.js";
 import { PolymarketFeed } from "./collectors/polymarket/polymarket-feed.js";
 import { MarketDiscovery } from "./collectors/polymarket/market-discovery.js";
 import { MarketState } from "./engine/market-state.js";
@@ -73,27 +73,42 @@ export async function runCollector(): Promise<void> {
     });
   }
 if (config.chainlinkEnabled) {
-    const chainlink = new ChainlinkFeed({
-      url: config.polymarketRtdsUrl,
-      symbol: "btc",
-      logger: logger.child("chainlink"),
-      reconnectInitialDelayMs: config.reconnectInitialDelayMs,
-      reconnectMaxDelayMs: config.reconnectMaxDelayMs,
-      staleTimeoutMs: config.staleTimeoutMs,
-      healthCheckIntervalMs: config.healthCheckIntervalMs,
-      onMalformed: (raw, src, err) => malformed.handle(raw, src, err),
-    });
-    chainlink.onEvent((e) => {
-      eventCount += 1;
-      void btcWriter.append(e, e.timestampMs);
-      marketState.applyBtcEvent(e);
-    });
-    feeds.push({
-      name: "chainlink",
-      connect: () => chainlink.connect(),
-      disconnect: () => chainlink.disconnect(),
-      health: () => chainlink.health(),
-    });
+    if (
+      !config.polymarketApiKey ||
+      !config.polymarketApiSecret ||
+      !config.polymarketApiPassphrase ||
+      !config.chainlinkApiKey
+    ) {
+      logger.warn(
+        "Chainlink feed (PolyBolt) disabled: missing POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE, or CHAINLINK_API_KEY (running Binance + Polymarket CLOB only)",
+      );
+    } else {
+      const chainlink = new PolyBoltPriceFeed({
+        url: config.polyboltWsUrl,
+        symbol: "btc",
+        logger: logger.child("chainlink"),
+        reconnectInitialDelayMs: config.reconnectInitialDelayMs,
+        reconnectMaxDelayMs: config.reconnectMaxDelayMs,
+        staleTimeoutMs: config.staleTimeoutMs,
+        healthCheckIntervalMs: config.healthCheckIntervalMs,
+        apiKey: config.polymarketApiKey,
+        apiSecret: config.polymarketApiSecret,
+        apiPassphrase: config.polymarketApiPassphrase,
+        chainlinkApiKey: config.chainlinkApiKey,
+        onMalformed: (raw, src, err) => malformed.handle(raw, src, err),
+      });
+      chainlink.onEvent((e) => {
+        eventCount += 1;
+        void btcWriter.append(e, e.timestampMs);
+        marketState.applyBtcEvent(e);
+      });
+      feeds.push({
+        name: "chainlink",
+        connect: () => chainlink.connect(),
+        disconnect: () => chainlink.disconnect(),
+        health: () => chainlink.health(),
+      });
+    }
   }
 
   let pmFeed: PolymarketFeed | null = null;
