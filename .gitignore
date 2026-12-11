@@ -13,3 +13,6 @@ ml/checkpoints/
 *.pt
 *.joblib
 
+__pycache__/
+*.pyc
+*.bak*
