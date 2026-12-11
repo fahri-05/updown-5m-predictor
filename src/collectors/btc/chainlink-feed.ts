@@ -20,19 +20,32 @@ interface ChainlinkPricePayload {
 }
 
 interface ChainlinkUpdateMessage {
-  topic: string;
-  type: string;
+  topic?: string;
+  type?: string;
+  op?: string;
   timestamp?: number; // server receive time ms
   payload?: ChainlinkPricePayload;
   connection_id?: string;
   error?: string;
   message?: string;
+  body?: {
+    message?: string;
+    [k: string]: unknown;
+  };
+}
+
+const UNEXPECTED_LOG_MAX_CHARS = 300;
+
+function truncateForLog(text: string, maxChars: number = UNEXPECTED_LOG_MAX_CHARS): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars)}...` : text;
 }
 
 export class ChainlinkFeed implements BtcFeed {
   readonly source = "chainlink" as const;
   private socket: ReconnectingSocket;
   private listeners: Array<(event: BtcMarketEvent) => void> = [];
+  private loggedUnexpectedThisConn = false;
+  private loggedNoticeThisConn = false;
 
   constructor(private readonly deps: BtcFeedDeps) {
     this.socket = new ReconnectingSocket({
@@ -69,11 +82,14 @@ export class ChainlinkFeed implements BtcFeed {
   }
 
   private emit(event: BtcMarketEvent): void {
+    this.socket.recordDataFrame(event.receivedTimestampMs);
     for (const listener of this.listeners) listener(event);
   }
 
   /** Resubscribes on every (re)connect — single subscription per connection. */
   private subscribe(): void {
+    this.loggedUnexpectedThisConn = false;
+    this.loggedNoticeThisConn = false;
     this.socket.sendText(
       JSON.stringify({
         action: "subscribe",
@@ -97,8 +113,28 @@ export class ChainlinkFeed implements BtcFeed {
       this.deps.onMalformed?.(raw, `chainlink:${this.deps.symbol}`, err as Error);
       return;
     }
+    if (
+      msg.type === "pong" ||
+      msg.op === "pong" ||
+      msg.type === "subscribed" ||
+      msg.op === "subscribed"
+    ) {
+      return;
+    }
     if (msg.topic !== "crypto_prices_chainlink" || msg.type !== "update") {
-      return; // ack/keepalive/other topics are not market data
+      const notice = msg.body?.message ?? msg.error ?? msg.message;
+      if (notice !== undefined) {
+        if (!this.loggedNoticeThisConn) {
+          this.loggedNoticeThisConn = true;
+          this.loggedUnexpectedThisConn = true;
+          const text = raw.length > UNEXPECTED_LOG_MAX_CHARS ? `${String(notice)} | raw=${raw}` : raw;
+          this.deps.logger.warn(`unexpected chainlink notice/error: ${truncateForLog(text)}`);
+        }
+      } else if (!this.loggedUnexpectedThisConn) {
+        this.loggedUnexpectedThisConn = true;
+        this.deps.logger.warn(`unexpected chainlink message: ${truncateForLog(raw)}`);
+      }
+      return;
     }
     const payload = msg.payload;
     if (!payload || typeof payload.value !== "number" || typeof payload.timestamp !== "number") {
