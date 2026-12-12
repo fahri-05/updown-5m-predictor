@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Upload folder snapshots/ langsung ke dataset Hugging Face (tanpa rclone/Drive).
+"""Upload the snapshots/ folder directly to a Hugging Face dataset (no rclone/Drive).
 
-Pakai:
-  python3 ops/snapshots_hf.py                 # upload file yang berumur > 15 menit
-  python3 ops/snapshots_hf.py --delete-local  # hapus file lokal setelah commit sukses
-  python3 ops/snapshots_hf.py --dry-run       # hanya tampilkan rencana
+Usage:
+  python3 ops/snapshots_hf.py                 # upload files older than 15 minutes
+  python3 ops/snapshots_hf.py --delete-local  # delete local files after a successful commit
+  python3 ops/snapshots_hf.py --dry-run       # only show the plan
 
-Env opsional: SNAP_DIR, SNAP_REPO, SNAP_TOKEN_FILE, SNAP_MIN_AGE_MIN, SNAP_BATCH
+Optional env vars: SNAP_DIR, SNAP_REPO, SNAP_TOKEN_FILE, SNAP_MIN_AGE_MIN, SNAP_BATCH
 """
 import argparse
 import fcntl
@@ -41,11 +41,11 @@ def main() -> None:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        log("lock sibuk, lewati run ini")
+        log("lock busy, skipping this run")
         return
 
     if not SNAP_DIR.is_dir():
-        log(f"folder tidak ada: {SNAP_DIR}")
+        log(f"folder does not exist: {SNAP_DIR}")
         sys.exit(1)
 
     done = set(STATE.read_text().split("\n")) if STATE.exists() else set()
@@ -59,7 +59,7 @@ def main() -> None:
             continue
         files.append((rel, p))
 
-    log(f"{len(files)} file siap diupload ke {REPO_ID}")
+    log(f"{len(files)} files ready to upload to {REPO_ID}")
     if a.dry_run or not files:
         return
 
@@ -76,7 +76,7 @@ def main() -> None:
         if a.delete_local:
             for _, p in chunk:
                 p.unlink(missing_ok=True)
-        log(f"commit OK: {len(ops)} file")
+        log(f"commit OK: {len(ops)} files")
 
 
 if __name__ == "__main__":

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """
-hf_v2.py - raw feed (JSONL) -> Parquet -> Hugging Face, langsung dari VPS.
+hf_v2.py - raw feed (JSONL) -> Parquet -> Hugging Face, run directly from the VPS.
 
-Layout (HFV2_LAYOUT): "flat" (default) = btc/TGL.parquet dan polymarket/TGL.parquet, skema sama dengan jalur
-lama (v1). "v2" = v2/<tabel>/TGL.parquet (tabel per jenis event).
+Layout (HFV2_LAYOUT): "flat" (default) = btc/TGL.parquet and polymarket/TGL.parquet, reusing the same
+schema as the legacy (v1) path. "v2" = v2/<table>/TGL.parquet (one table per event type).
 
-Subcommand:
-  convert    ubah file raw jam-an yang sudah selesai jadi Parquet staging (jalankan tiap jam)
-  publish    gabung staging jadi 1 file/tabel/hari, upload 1 commit ke HF, salin ke Drive (harian)
-  status     ringkasan kondisi (tempel output ini ke chat kalau ada masalah)
-  compare D  bandingkan jumlah baris layout lama (v1) vs v2 untuk tanggal D
-  backfill D...  bangun v2 dari file v1 di HF untuk tanggal D (raw sudah tidak ada)
-  cardsnippet    cetak baris YAML config untuk dataset card (hanya layout v2)
-  migrate D... [--from-hf]  ubah staging layout v2 jadi flat; --from-hf: bangun dari v2/<tabel>/D.parquet di HF
-  selftest   uji end-to-end dengan data sintetis (tanpa jaringan)
+Subcommands:
+  convert    turn finished hourly raw files into Parquet staging (run every hour)
+  publish    merge staging into a single file/table per day, upload 1 commit to HF, copy to Drive (daily)
+  status     condition summary (paste this output into the chat if something is wrong)
+  compare D  compare row counts of the legacy (v1) layout vs v2 for date D
+  backfill D...  build v2 from v1 files on HF for date D (raw no longer exists)
+  cardsnippet    print YAML config lines for the dataset card (v2 layout only)
+  migrate D... [--from-hf]  convert v2 staging to flat; --from-hf: build from v2/<table>/D.parquet on HF
+  selftest   end-to-end test with synthetic data (offline)
 
-Variabel lingkungan opsional: HFV2_DATA_DIR, HFV2_STAGING, HFV2_STATE, HFV2_REPO,
+Optional environment variables: HFV2_DATA_DIR, HFV2_STAGING, HFV2_STATE, HFV2_REPO,
 HFV2_TOKEN_FILE, HFV2_DRIVE, HFV2_DRIVE_KEEP_DAYS, HFV2_CHUNK_MB, HFV2_LAYOUT, HFV2_KEEP_TICK.
 """
 from __future__ import annotations
@@ -52,8 +52,8 @@ CHUNK_BYTES = int(os.environ.get("HFV2_CHUNK_MB", "80")) * 1024 * 1024
 MIN_FREE_GB = 8.0
 CATEGORIES = ("btc", "polymarket")
 LAYOUT = os.environ.get("HFV2_LAYOUT", "flat")
-assert LAYOUT in ("flat", "v2"), "HFV2_LAYOUT harus flat atau v2"
-KEEP_TICK = os.environ.get("HFV2_KEEP_TICK", "") == "1"  # simpan tickSize/minOrderSize/negRisk (menambah kolom)
+assert LAYOUT in ("flat", "v2"), "HFV2_LAYOUT must be flat or v2"
+KEEP_TICK = os.environ.get("HFV2_KEEP_TICK", "") == "1"  # keep tickSize/minOrderSize/negRisk (adds columns)
 REPO_PREFIX = "" if LAYOUT == "flat" else "v2"
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 HOUR_RE = re.compile(r"(\d\d)\.jsonl(\.gz)?")
@@ -74,7 +74,7 @@ CANON = {
 }
 EXPLICIT = pa.schema([pa.field(k, v) for k, v in CANON.items()])
 
-# Skema jalur lama (v1), disalin dari btc/2026-11-08.parquet dan polymarket/2026-11-08.parquet di HF.
+# Legacy (v1) schema, copied from btc/2026-11-08.parquet and polymarket/2026-11-08.parquet on HF.
 BOOL = pa.bool_()
 LEVEL_L = pa.list_(pa.field("element", LEVEL))
 OLD_BTC = pa.schema([
@@ -138,7 +138,7 @@ def mark_published(d: str) -> None:
 
 
 def start_date() -> str:
-    """Tanggal pertama yang boleh diproses (hindari hari parsial). Default: besok."""
+    """First date allowed for processing (avoid partial days). Default: tomorrow."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     p = STATE_DIR / "start_date.txt"
     if not p.exists():
@@ -165,7 +165,7 @@ class Lock:
                 return self
             except BlockingIOError:
                 if time.time() >= deadline:
-                    log("proses lain masih jalan (lock sibuk), lewati run ini.")
+                    log("another process holds the lock, skipping this run.")
                     sys.exit(0)
                 time.sleep(10)
 
@@ -196,7 +196,7 @@ def _parse(raw: bytes) -> pa.Table:
 
 
 def parse_chunk(raw: bytes):
-    """Return (table|None, bad_lines). Baris korup dilewati."""
+    """Return (table|None, bad_lines). Corrupt rows are skipped."""
     try:
         return _parse(raw), 0
     except Exception:
@@ -270,7 +270,7 @@ def add_ts(t: pa.Table) -> pa.Table:
             return t
         except Exception:
             continue
-    log("peringatan: gagal membuat kolom ts, timestampUtc dipertahankan")
+    log("warning: failed to create the ts column, keeping timestampUtc")
     return t
 
 
@@ -284,7 +284,7 @@ def finalize(t: pa.Table) -> pa.Table:
 
 
 def flat_finalize(category: str, t: pa.Table) -> pa.Table:
-    """Sejajarkan ke skema lama persis. Baris tidak pernah dibuang; kolom asing non-null dilaporkan."""
+    """Align to the exact legacy schema. Rows are never dropped; unknown non-null columns are reported."""
     schema = flat_schema(category)
     n = t.num_rows
     cols = []
@@ -300,7 +300,7 @@ def flat_finalize(category: str, t: pa.Table) -> pa.Table:
         if c not in schema.names and c not in KNOWN_DROP and c not in _WARNED \
                 and t.column(c).null_count < n:
             _WARNED.add(c)
-            alert(f"kolom tidak dikenal dibuang pada layout flat: {c} ({category})")
+            alert(f"unknown column dropped on flat layout: {c} ({category})")
     return pa.Table.from_arrays(cols, schema=schema)
 
 
@@ -398,16 +398,16 @@ def convert_hour(cat: str, d: str, h: int, src: Path, delete_raw: bool) -> None:
     expected = stats["lines"] - stats["bad_lines"]
     got = sum(stats["rows"].values())
     if expected != got:
-        raise RuntimeError(f"jumlah baris tidak cocok {cat} {d} {h:02d}: sumber={expected} hasil={got}")
+        raise RuntimeError(f"row count mismatch {cat} {d} {h:02d}: source={expected} got={got}")
     (hdir / f"{cat}_{h:02d}.json").write_text(json.dumps(stats))
-    log(f"convert OK {cat} {d} {h:02d}: {got:,} baris, {stats['bad_lines']} baris korup dilewati")
+    log(f"convert OK {cat} {d} {h:02d}: {got:,} rows, {stats['bad_lines']} corrupt rows skipped")
     if delete_raw:
         src.unlink()
 
 
 def convert_pending(delete_raw: bool = False, only_date: str | None = None) -> None:
     if free_gb() < MIN_FREE_GB:
-        alert(f"disk bebas {free_gb():.1f} GB < {MIN_FREE_GB} GB, convert dilewati")
+        alert(f"free disk {free_gb():.1f} GB < {MIN_FREE_GB} GB, convert skipped")
         return
     for cat, d, h, f in eligible_raw(utcnow()):
         if only_date and d != only_date:
@@ -421,7 +421,7 @@ def convert_pending(delete_raw: bool = False, only_date: str | None = None) -> N
             convert_hour(cat, d, h, f, delete_raw)
         except Exception as e:
             log(traceback.format_exc())
-            alert(f"convert gagal {cat} {d} {h:02d}: {e}")
+            alert(f"convert failed {cat} {d} {h:02d}: {e}")
 
 
 # ----------------------------------------------------------------------------- publish
@@ -451,7 +451,7 @@ def merge_table(d: str, tname: str):
     src_rows = sum(pq.ParquetFile(p).metadata.num_rows for p in parts)
     out_rows = pq.ParquetFile(tmp).metadata.num_rows
     if not (total == src_rows == out_rows):
-        raise RuntimeError(f"merge {tname} {d}: parts={src_rows} ditulis={total} footer={out_rows}")
+        raise RuntimeError(f"merge {tname} {d}: parts={src_rows} written={total} footer={out_rows}")
     os.replace(tmp, out)
     marker.write_text(str(out_rows))
     return out, out_rows
@@ -486,7 +486,7 @@ def hf_commit(d: str, outs: dict, manifest_path: Path) -> None:
     create_repo(REPO_ID, repo_type="dataset", private=False, exist_ok=True, token=token)
     ops = [CommitOperationAdd(path_in_repo=rpath(t, f"{d}.parquet"), path_or_fileobj=str(p))
            for t, p in outs.items()]
-    if LAYOUT != "flat":  # layout flat: manifest hanya disimpan lokal supaya repo tetap bersih
+    if LAYOUT != "flat":  # flat layout: manifest is kept locally so the repo stays clean
         ops.append(CommitOperationAdd(path_in_repo=rpath("manifest", f"{d}.json"),
                                       path_or_fileobj=str(manifest_path)))
     paths = [o.path_in_repo for o in ops]
@@ -499,7 +499,7 @@ def hf_commit(d: str, outs: dict, manifest_path: Path) -> None:
 
     try:
         if remote_ok():
-            log(f"HF: {d} sudah lengkap di repo, upload dilewati")
+            log(f"HF: {d} already complete on the repo, upload skipped")
             return
     except Exception:
         pass
@@ -507,18 +507,18 @@ def hf_commit(d: str, outs: dict, manifest_path: Path) -> None:
     for attempt in range(1, 5):
         try:
             api.create_commit(repo_id=REPO_ID, repo_type="dataset", operations=ops,
-                              commit_message=(f"{d}: {len(outs)} file" if LAYOUT == "flat" else f"v2 {d}: {len(outs)} tabel"))
+                              commit_message=(f"{d}: {len(outs)} files" if LAYOUT == "flat" else f"v2 {d}: {len(outs)} tables"))
             last = None
             break
         except Exception as e:
             last = e
-            log(f"HF commit gagal (percobaan {attempt}/4): {e}")
+            log(f"HF commit failed (attempt {attempt}/4): {e}")
             time.sleep(60 * attempt)
     if last is not None:
         raise last
     if not remote_ok():
-        raise RuntimeError(f"verifikasi ukuran file di HF gagal untuk {d}")
-    log(f"HF: {d} terupload dan terverifikasi ({len(ops)} file)")
+        raise RuntimeError(f"HF file-size verification failed for {d}")
+    log(f"HF: {d} uploaded and verified ({len(ops)} files)")
 
 
 def drive_copy(d: str) -> None:
@@ -539,29 +539,29 @@ def drive_prune() -> None:
         name = name.strip("/")
         if DATE_RE.fullmatch(name) and name < cutoff:
             subprocess.run(["rclone", "purge", f"{DRIVE_REMOTE}/{name}"], check=False)
-            log(f"Drive: hapus salinan lama {name}")
+            log(f"Drive: removed stale copy {name}")
 
 
 def publish_date(d: str, dry_run: bool, no_drive: bool, allow_partial: bool) -> bool:
     ddir = STAGING / d
     tables = sorted(p.name for p in ddir.iterdir() if p.is_dir() and not p.name.startswith("_"))
     if not tables:
-        log(f"{d}: tidak ada tabel staging, lewati")
+        log(f"{d}: no staging tables, skipping")
         return False
     if LAYOUT == "flat" and any(t not in CATEGORIES for t in tables):
         stale = [t for t in tables if t not in CATEGORIES]
-        alert(f"{d}: masih ada staging layout v2 {stale}. Jalankan: hf_v2.py migrate {d}")
+        alert(f"{d}: v2 staging still present for {stale}. Run: hf_v2.py migrate {d}")
         return False
     if LAYOUT == "flat":
         unfinished = [t for t in tables if not list((ddir / "_hours").glob(f"{t}_*.json"))]
         if unfinished:
-            alert(f"{d}: {unfinished} punya part staging tapi tanpa penanda selesai "
-                  f"(convert atau migrate belum tuntas). Tidak diterbitkan, ulangi prosesnya.")
+            alert(f"{d}: {unfinished} have staging parts but no completion marker "
+                  f"(convert or migrate not finished). Not published; rerun the process.")
             return False
     info = category_info(d)
     missing = {c: v["hours_missing"] for c, v in info.items() if v["hours_missing"]}
     if missing and not allow_partial:
-        alert(f"{d}: jam hilang {missing}. Jika raw tidak bisa dipulihkan, jalankan "
+        alert(f"{d}: missing hours {missing}. If the raw data cannot be restored, run "
               f"'publish --date {d} --allow-partial'")
         return False
     outs, rows = {}, {}
@@ -578,10 +578,10 @@ def publish_date(d: str, dry_run: bool, no_drive: bool, allow_partial: bool) -> 
     (STATE_DIR / "manifests").mkdir(parents=True, exist_ok=True)
     shutil.copy(mpath, STATE_DIR / "manifests" / f"{d}.json")
     total = sum(rows.values())
-    log(f"{d}: {len(tables)} tabel, {total:,} baris, "
+    log(f"{d}: {len(tables)} tables, {total:,} rows, "
         f"{sum(o.stat().st_size for o in outs.values())/1e9:.2f} GB Parquet")
     if dry_run:
-        log("dry-run: upload, salinan Drive, dan penandaan published dilewati")
+        log("dry-run: upload, Drive copy, and Published marking skipped")
         return True
     hf_commit(d, outs, mpath)
     if not no_drive:
@@ -605,7 +605,7 @@ def publish_all(dry_run=False, only_date=None, no_drive=False, allow_partial=Fal
             publish_date(d, dry_run, no_drive, allow_partial)
         except Exception as e:
             log(traceback.format_exc())
-            alert(f"publish gagal {d}: {e}")
+            alert(f"publish failed {d}: {e}")
     if not dry_run and not no_drive:
         drive_prune()
 
@@ -613,7 +613,7 @@ def publish_all(dry_run=False, only_date=None, no_drive=False, allow_partial=Fal
 # ----------------------------------------------------------------------------- backfill
 def backfill(dates: list[str]) -> None:
     if LAYOUT == "flat":
-        print("backfill v1->v2 tidak berlaku pada layout flat.")
+        print("backfill v1->v2 does not apply on flat layout.")
         return
     from huggingface_hub import hf_hub_download
 
@@ -645,10 +645,10 @@ def backfill(dates: list[str]) -> None:
                 {"category": cat, "date": d, "hour": None, "source_file": "v1_parquet",
                  "lines": expected, "bad_lines": 0, "rows": rows}))
             os.remove(local)
-            log(f"backfill OK {cat} {d}: {got:,} baris")
+            log(f"backfill OK {cat} {d}: {got:,} rows")
     shutil.rmtree(STAGING / "_dl", ignore_errors=True)
-    log("backfill selesai. Jalankan 'publish --date D --no-drive' untuk tiap tanggal "
-        "(tanggal harus lebih lama dari hari ini).")
+    log("backfill finished. Run 'publish --date D --no-drive' for each date "
+        "(dates must be older than today).")
 
 
 # ----------------------------------------------------------------------------- migrate (v2 -> flat)
@@ -656,7 +656,7 @@ POLY_TYPE = {"book": "book", "price_change": "book", "last_trade_price": "trade"
 
 
 def iso_from_ms(col):
-    """Sama dengan isoUtc() di collector: 2026-12-10T12:00:00.123Z"""
+    """Same as isoUtc() in the collector: 2026-12-10T12:00:00.123Z"""
     ms = pc.cast(col, pa.int64())
     secs = pc.divide(ms, pa.scalar(1000, pa.int64()))
     rem = pc.subtract(ms, pc.multiply(secs, pa.scalar(1000, pa.int64())))
@@ -666,7 +666,7 @@ def iso_from_ms(col):
 
 
 def v2_to_raw(cat: str, tname: str, t: pa.Table) -> pa.Table:
-    """Kembalikan kolom yang dibuang tabel v2 (type, timestampUtc) agar bisa disusun ke skema lama."""
+    """Restore the columns dropped by v2 tables (type, timestampUtc) so rows can fit the legacy schema."""
     suffix = tname[len(cat) + 1:]
     if cat == "polymarket":
         typ = POLY_TYPE.get(suffix)
@@ -709,12 +709,12 @@ def migrate_local(d: str) -> None:
             if total_src != total_out:
                 raise RuntimeError(f"migrate {d} {tname}: sumber={total_src} hasil={total_out}")
             shutil.rmtree(tdir)
-            log(f"migrate OK {d} {tname}: {total_out:,} baris")
+            log(f"migrate OK {d} {tname}: {total_out:,} rows")
     shutil.rmtree(ddir / "_out", ignore_errors=True)
 
 
 def _mig_table(d: str, cat: str, tname: str, revision: str) -> None:
-    """Satu tabel v2 -> part flat. Dijalankan di proses terpisah supaya memori kembali bersih."""
+    """Convert a single v2 table to flat parts. Run as a separate process so memory is released."""
     from huggingface_hub import hf_hub_download
 
     ddir = STAGING / d
@@ -733,12 +733,12 @@ def _mig_table(d: str, cat: str, tname: str, revision: str) -> None:
     os.remove(local)
     (ddir / "_mig").mkdir(parents=True, exist_ok=True)
     (ddir / "_mig" / f"{tname}.rows").write_text(str(got))
-    log(f"migrate OK {tname}: {got:,} baris")
+    log(f"migrate OK {tname}: {got:,} rows")
 
 
 def migrate_from_hf(d: str, revision: str = "") -> None:
-    """Bangun staging flat tanggal D dari v2/<tabel>/D.parquet di HF (raw sudah tidak ada).
-    revision: hash commit kalau folder v2 sudah dihapus dari branch main."""
+    """Build flat staging for date D from v2/<table>/D.parquet on HF (raw is gone).
+    revision: commit hash if the v2 folder has been removed from the main branch."""
     from huggingface_hub import HfApi
 
     files = HfApi(token=read_token()).list_repo_files(REPO_ID, repo_type="dataset",
@@ -753,25 +753,25 @@ def migrate_from_hf(d: str, revision: str = "") -> None:
                         if p.startswith("v2/") and p.count("/") == 2 and p.endswith(f"/{d}.parquet")
                         and p.split("/")[1].startswith(cat + "_"))
         if not tables:
-            raise RuntimeError(f"tidak ada tabel v2 {cat} untuk {d} di HF (revisi={revision or 'main'})")
+            raise RuntimeError(f"no v2 tables {cat} for {d} on HF (revision={revision or 'main'})")
         total = 0
         for tname in tables:
             r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "_mig_table",
                                 d, cat, tname, revision or "-"])
             if r.returncode != 0:
-                raise RuntimeError(f"migrate {tname} gagal (kode {r.returncode}, mungkin kehabisan RAM). "
-                                   f"Staging {cat} belum lengkap dan TIDAK akan diterbitkan.")
+                raise RuntimeError(f"migrate {tname} failed (code {r.returncode}, possibly out of RAM). "
+                                   f"Staging {cat} is incomplete and will NOT be published.")
             total += int((ddir / "_mig" / f"{tname}.rows").read_text())
         hdir = ddir / "_hours"
         hdir.mkdir(parents=True, exist_ok=True)
         (hdir / f"{cat}_backfill.json").write_text(json.dumps(
             {"category": cat, "date": d, "hour": None, "source_file": "v2_parquet_hf",
              "lines": total, "bad_lines": 0, "rows": {cat: total}}))
-        log(f"migrate {cat} {d}: {total:,} baris dari {len(tables)} tabel")
+        log(f"migrate {cat} {d}: {total:,} rows from {len(tables)} tables")
     shutil.rmtree(STAGING / "_dl", ignore_errors=True)
     shutil.rmtree(ddir / "_mig", ignore_errors=True)
-    log(f"migrate selesai {d}. Hapus tanggal ini dari published.txt (kalau ada), lalu: "
-        f"publish --date {d} --dry-run, cocokkan total baris, baru publish --date {d} --no-drive")
+    log(f"migrate finished {d}. If present, remove this date from published.txt, then: "
+        f"run publish --date {d} --dry-run, compare the total rows, then publish --date {d} --no-drive")
 
 
 def migrate(dates: list, from_hf: bool, revision: str = "") -> None:
@@ -785,32 +785,32 @@ def migrate(dates: list, from_hf: bool, revision: str = "") -> None:
 # ----------------------------------------------------------------------------- status / compare / card
 def status() -> None:
     now = utcnow()
-    print(f"waktu UTC       : {now:%Y-%m-%d %H:%M}")
+    print(f"UTC time        : {now:%Y-%m-%d %H:%M}")
     print(f"layout          : {LAYOUT}")
-    print(f"disk bebas      : {free_gb():.1f} GB (minimum {MIN_FREE_GB} GB)")
+    print(f"free disk       : {free_gb():.1f} GB (minimum {MIN_FREE_GB} GB)")
     print(f"start_date      : {start_date()}")
     pub = sorted(load_published())
-    print(f"published       : {len(pub)} hari, terakhir: {pub[-5:]}")
-    print(f"raw menunggu    : {len(eligible_raw(now))} file jam-an")
+    print(f"published       : {len(pub)} days, last: {pub[-5:]}")
+    print(f"raw pending     : {len(eligible_raw(now))} hourly files")
     if STAGING.exists():
         for d in sorted(p.name for p in STAGING.iterdir() if p.is_dir() and DATE_RE.fullmatch(p.name)):
             size = sum(f.stat().st_size for f in (STAGING / d).rglob("*") if f.is_file())
             info = category_info(d)
-            brief = {c: f"{len(v['hours_present'])} jam" + (" (backfill)" if v["from_backfill"] else "")
+            brief = {c: f"{len(v['hours_present'])} hours" + (" (backfill)" if v["from_backfill"] else "")
                      for c, v in info.items()}
             print(f"staging {d}  : {size/1e9:.2f} GB  {brief}")
     a = STATE_DIR / "ALERT.txt"
     if a.exists():
-        print("ALERT terakhir  :")
+        print("last ALERT      :")
         for line in a.read_text().splitlines()[-8:]:
             print("  " + line)
     else:
-        print("ALERT           : tidak ada")
+        print("ALERT           : none")
 
 
 def compare(d: str) -> None:
     if LAYOUT == "flat":
-        print("compare tidak berlaku pada layout flat (tidak ada v2 untuk dibandingkan).")
+        print("compare does not apply on flat layout (no v2 to compare).")
         return
     from huggingface_hub import HfApi, HfFileSystem
 
@@ -828,12 +828,12 @@ def compare(d: str) -> None:
         v2_paths = [p for p in files if p.startswith(f"{REPO_PREFIX}/{cat}_") and p.endswith(f"/{d}.parquet")]
         v2 = sum(rows_of(p) for p in v2_paths) if v2_paths else None
         diff = None if v1 is None or v2 is None else v2 - v1
-        print(f"{cat:11s} v1={v1}  v2={v2}  selisih={diff}  tabel_v2={len(v2_paths)}")
+        print(f"{cat:11s} v1={v1}  v2={v2}  diff={diff}  v2_tables={len(v2_paths)}")
 
 
 def cardsnippet() -> None:
     if LAYOUT == "flat":
-        print("cardsnippet tidak perlu pada layout flat: config btc dan polymarket yang lama tetap dipakai.")
+        print("cardsnippet is not needed on flat layout: the legacy btc and polymarket configs are kept.")
         return
     from huggingface_hub import HfApi
 
@@ -885,7 +885,7 @@ def _selftest_lines(hour, t0):
         j(type="ticker", timestampUtc=utc(ts + 2), timestampMs=ts + 2, symbol="btc/usd", price=83001,
           source="chainlink", exchangeTimestampMs=ts + 2, receivedTimestampMs=ts + 3,
           serverTimestampMs=ts + 3, fullAccuracyValue="83001000000000000000000"),
-        '{"type":"trade","price":',  # baris korup
+        '{"type":"trade","price":',  # corrupt row
     ]
     base = dict(marketId="m", conditionId="m", tokenId="1", outcome="UP", source="polymarket")
     pm = [
@@ -918,7 +918,7 @@ def _selftest_case(layout: str) -> None:
     convert_pending()
     info = category_info(d)
     for cat in CATEGORIES:
-        assert info[cat]["hours_present"] == [0, 1], f"jam {cat}: {info[cat]['hours_present']}"
+        assert info[cat]["hours_present"] == [0, 1], f"hours {cat}: {info[cat]['hours_present']}"
     assert info["btc"]["bad_lines_skipped"] == 2
     publish_all(dry_run=True, only_date=d, allow_partial=True)
     outs = sorted((STAGING / d / "_out").glob("*/*.parquet"))
@@ -933,8 +933,8 @@ def _selftest_case(layout: str) -> None:
             assert "type" not in cols and "ts" in cols, f"kolom {p.parent.name}: {cols}"
         else:
             sch = flat_schema(cat)
-            assert pf.schema_arrow.equals(sch), f"skema {cat} beda:\n{pf.schema_arrow}\nvs\n{sch}"
-    assert total == good, f"baris {total} != {good}"
+            assert pf.schema_arrow.equals(sch), f"schema {cat} differs:\n{pf.schema_arrow}\nvs\n{sch}"
+    assert total == good, f"rows {total} != {good}"
     if layout == "v2":
         assert "polymarket_price_change" in names and "polymarket_last_trade_price" in names, names
     else:
@@ -943,12 +943,12 @@ def _selftest_case(layout: str) -> None:
         assert set(pm_t.column("type").to_pylist()) == {"book", "trade", "ticker"}
         assert pm_t.column("timestampUtc").null_count == 0
         assert pa.types.is_null(pm_t.schema.field("tickSize").type)
-    print(f"[{layout}] tabel/file: {names} | baris: {total}")
+    print(f"[{layout}] tables/files: {names} | rows: {total}")
     shutil.rmtree(base, ignore_errors=True)
 
 
 def _selftest_migrate() -> None:
-    """Jam 0 dikonversi di layout v2, lalu migrate ke flat, jam 1 dikonversi flat: hasil harus utuh."""
+    """Hour 0 converted under v2 layout, then migrated to flat; hour 1 converted as flat: results must be intact."""
     global LAYOUT, REPO_PREFIX
     base = _selftest_env()
     d, t0 = "2026-01-01", 1767225600000
@@ -968,15 +968,15 @@ def _selftest_migrate() -> None:
     for cat, n in (("btc", 6), ("polymarket", 8)):
         t = pq.read_table(STAGING / d / "_out" / cat / f"{d}.parquet")
         assert t.num_rows == n, f"{cat}: {t.num_rows} != {n}"
-        assert t.schema.equals(flat_schema(cat)), f"skema {cat} setelah migrate beda"
+        assert t.schema.equals(flat_schema(cat)), f"schema {cat} differs after migrate"
         assert t.column("type").null_count == 0, f"type null pada {cat}"
         assert t.column("timestampUtc").null_count == 0
-    # timestampUtc hasil rekonstruksi harus sama dengan isoUtc() collector
+    # reconstructed timestampUtc must equal the collector's isoUtc()
     _, _, utc = _selftest_lines(0, t0)
     t = pq.read_table(STAGING / d / "_out" / "btc" / f"{d}.parquet")
     expect = {utc(t0 + 1), utc(t0 + 2), utc(t0)}
     assert expect <= set(t.column("timestampUtc").to_pylist()), "timestampUtc rekonstruksi beda"
-    print("[migrate] v2 -> flat: baris, skema, type, timestampUtc OK")
+    print("[migrate] v2 -> flat: rows, schema, type, timestampUtc OK")
     shutil.rmtree(base, ignore_errors=True)
 
 
@@ -992,7 +992,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("convert")
-    c.add_argument("--delete-raw", action="store_true", help="hapus raw lokal setelah dikonversi (Tahap 2)")
+    c.add_argument("--delete-raw", action="store_true", help="delete local raw after conversion (Stage 2)")
     p = sub.add_parser("publish")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--date")
@@ -1008,7 +1008,7 @@ def main() -> None:
     mg = sub.add_parser("migrate")
     mg.add_argument("dates", nargs="+")
     mg.add_argument("--from-hf", action="store_true")
-    mg.add_argument("--revision", default="", help="hash commit HF (kalau folder v2 sudah dihapus dari main)")
+    mg.add_argument("--revision", default="", help="HF commit hash (if the v2 folder has been removed from main)")
     mt = sub.add_parser("_mig_table")  # internal
     for arg in ("date", "cat", "tname", "revision"):
         mt.add_argument(arg)
