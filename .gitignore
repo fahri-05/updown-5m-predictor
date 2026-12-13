@@ -16,3 +16,4 @@ ml/checkpoints/
 __pycache__/
 *.pyc
 *.bak*
+BUGS_FOUND.md
