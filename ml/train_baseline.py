@@ -18,7 +18,7 @@ from sklearn.metrics import (
 )
 
 from dataset import prepare_ml_data
-from evaluate import evaluate_by_seconds_remaining
+from evaluate import evaluate_by_seconds_remaining, trading_kwargs
 
 
 def evaluate_predictions(
@@ -93,7 +93,7 @@ def train_baseline(
         sec_test = df_test["secondsRemaining"].values
         pm_test = df_test["pmImpliedProbUp"].values if "pmImpliedProbUp" in df_test.columns else np.full_like(y_test_eval, 0.5)
         print(f"\n[Logistic Regression] Time-Segmented Test Evaluation:")
-        evaluate_by_seconds_remaining(y_test_eval, test_probs_lr, pm_test, sec_test)
+        evaluate_by_seconds_remaining(y_test_eval, test_probs_lr, pm_test, sec_test, **trading_kwargs(df_test))
 
     joblib.dump(lr, ckpt_dir / "baseline_lr.joblib")
 
@@ -104,11 +104,14 @@ def train_baseline(
 
     params = {
         "objective": "binary",
-        "metric": ["binary_logloss", "auc"],
+        "metric": "binary_logloss",
         "boosting_type": "gbdt",
         "learning_rate": 0.03,
-        "num_leaves": 31,
-        "max_depth": 5,
+        "num_leaves": 15,
+        "max_depth": 4,
+        # ~1200 near-duplicate rows per window -> demand large leaves, regularise
+        "min_data_in_leaf": 2000,
+        "lambda_l2": 10.0,
         "feature_fraction": 0.8,
         "bagging_fraction": 0.8,
         "bagging_freq": 1,
@@ -116,16 +119,17 @@ def train_baseline(
         "random_state": 42,
     }
 
-    valid_sets = [lgb_train]
     if lgb_val:
-        valid_sets.append(lgb_val)
-
-    gbm = lgb.train(
-        params,
-        lgb_train,
-        num_boost_round=150,
-        valid_sets=valid_sets,
-    )
+        gbm = lgb.train(
+            params,
+            lgb_train,
+            num_boost_round=1000,
+            valid_sets=[lgb_val],
+            callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(0)],
+        )
+        print(f"LightGBM best iteration (early stopping on validation): {gbm.best_iteration}")
+    else:
+        gbm = lgb.train(params, lgb_train, num_boost_round=150)
 
     if len(X_val) > 0:
         val_probs_gbm = gbm.predict(X_val)
@@ -139,7 +143,7 @@ def train_baseline(
         sec_test = df_test["secondsRemaining"].values
         pm_test = df_test["pmImpliedProbUp"].values if "pmImpliedProbUp" in df_test.columns else np.full_like(y_test_eval, 0.5)
         print(f"\n[LightGBM] Time-Segmented Test Evaluation:")
-        evaluate_by_seconds_remaining(y_test_eval, test_probs_gbm, pm_test, sec_test)
+        evaluate_by_seconds_remaining(y_test_eval, test_probs_gbm, pm_test, sec_test, **trading_kwargs(df_test))
 
     # Feature Importance
     print("\n--- Top 10 Most Important Features (LightGBM) ---")

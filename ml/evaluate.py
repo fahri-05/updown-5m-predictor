@@ -15,8 +15,31 @@ import pandas as pd
 from sklearn.metrics import accuracy_score, brier_score_loss, roc_auc_score
 import torch
 
-from dataset import load_dataset, split_by_market_window
+from dataset import FEATURE_COLS, load_dataset, split_by_market_window
 from models import PolymarketMLP
+
+
+# Polymarket taker fee coefficient for BTC 5m/15m up/down markets (docs.polymarket.com/trading/fees):
+#   fee = shares * rate * p * (1 - p).  Rates change over time -> verify before trusting ROI
+#   (CLOB: GET /fee-rate?token_id=...).  Makers pay 0.
+DEFAULT_TAKER_FEE_RATE = 0.05
+
+
+def taker_cost_per_share(ask: np.ndarray, fee_rate: float) -> np.ndarray:
+    """Entry cost per share when crossing the spread: ask + taker fee (fee_rate * p * (1-p))."""
+    ask = np.asarray(ask, dtype=float)
+    return ask + fee_rate * ask * (1.0 - ask)
+
+
+def trading_kwargs(df: "pd.DataFrame", fee_rate: float = DEFAULT_TAKER_FEE_RATE) -> Dict:
+    """Extra kwargs for the evaluators: executable asks + fee (empty dict if asks unavailable)."""
+    if df is not None and "upAsk" in df.columns and "downAsk" in df.columns:
+        return {
+            "up_ask": df["upAsk"].values,
+            "down_ask": df["downAsk"].values,
+            "fee_rate": fee_rate,
+        }
+    return {}
 
 
 # Standard 5-minute market window slices (300 seconds total)
@@ -68,26 +91,53 @@ def evaluate_trading_edge(
     pm_prob_up: np.ndarray,
     edge_threshold: float = 0.05,
     verbose: bool = True,
+    up_ask: Optional[np.ndarray] = None,
+    down_ask: Optional[np.ndarray] = None,
+    fee_rate: float = 0.0,
 ) -> dict:
-    """Simulates trading outcomes when model probability diverges from Polymarket implied odds."""
+    """Simulates trading outcomes when model probability diverges from Polymarket prices.
+
+    Two modes:
+      * Executable (pass up_ask & down_ask): buys at the ASK and pays the taker fee
+        (fee_rate * p * (1-p) per share). A bet is placed only if the model's expected edge
+        over the *all-in cost* exceeds edge_threshold. ROI = PnL / capital actually spent.
+      * Legacy (no asks): buys at the mid-derived pmImpliedProbUp with no spread/fee.
+        Optimistic; kept for backward compatibility.
+    """
     n_samples = len(y_true)
     bets = []
+    executable = up_ask is not None and down_ask is not None
+
+    if executable:
+        up_cost = taker_cost_per_share(up_ask, fee_rate)
+        down_cost_arr = taker_cost_per_share(down_ask, fee_rate)
 
     for i in range(n_samples):
         model_prob = y_prob[i]
-        market_prob = pm_prob_up[i]
         actual = y_true[i]
 
-        # Edge exists if model is significantly more bullish or bearish than market
+        if executable:
+            ua, da = float(up_ask[i]), float(down_ask[i])
+            # ask == 0 / >= 1 means no executable quote in the book -> skip
+            if model_prob - up_cost[i] > edge_threshold and 0.0 < ua < 1.0:
+                cost = float(up_cost[i])
+                pnl = (1.0 - cost) if actual == 1 else -cost
+                bets.append({"side": "UP", "won": actual == 1, "pnl": pnl, "cost": cost})
+            elif (1.0 - model_prob) - down_cost_arr[i] > edge_threshold and 0.0 < da < 1.0:
+                cost = float(down_cost_arr[i])
+                pnl = (1.0 - cost) if actual == 0 else -cost
+                bets.append({"side": "DOWN", "won": actual == 0, "pnl": pnl, "cost": cost})
+            continue
+
+        market_prob = pm_prob_up[i]
         if model_prob > market_prob + edge_threshold:
-            # Bet UP: cost is market_prob, payoff is 1.0 if actual==1 else 0.0
-            pnl = (1.0 - market_prob) if actual == 1 else -market_prob
-            bets.append({"side": "UP", "won": actual == 1, "pnl": pnl})
+            cost = market_prob
+            pnl = (1.0 - cost) if actual == 1 else -cost
+            bets.append({"side": "UP", "won": actual == 1, "pnl": pnl, "cost": cost})
         elif model_prob < market_prob - edge_threshold:
-            # Bet DOWN: cost is (1.0 - market_prob), payoff is 1.0 if actual==0 else 0.0
-            down_cost = 1.0 - market_prob
-            pnl = (1.0 - down_cost) if actual == 0 else -down_cost
-            bets.append({"side": "DOWN", "won": actual == 0, "pnl": pnl})
+            cost = 1.0 - market_prob
+            pnl = (1.0 - cost) if actual == 0 else -cost
+            bets.append({"side": "DOWN", "won": actual == 0, "pnl": pnl, "cost": cost})
 
     if not bets:
         if verbose:
@@ -105,11 +155,12 @@ def evaluate_trading_edge(
     wins = sum(1 for b in bets if b["won"])
     win_rate = wins / total_bets
     total_pnl = sum(b["pnl"] for b in bets)
-    total_capital_risked = total_bets * 0.50  # average ~0.50 risk per bet
+    total_capital_risked = sum(b["cost"] for b in bets)  # real capital spent, not a flat 0.50/bet
     roi = total_pnl / max(0.01, total_capital_risked)
 
     if verbose:
-        print(f"\n--- Simulated Trading Edge Evaluation (threshold: {edge_threshold:.1%}) ---")
+        mode = f"executable: ask + taker fee {fee_rate:.2%} coeff" if executable else "LEGACY mid-price, no fee (optimistic)"
+        print(f"\n--- Simulated Trading Edge Evaluation (threshold: {edge_threshold:.1%}, {mode}) ---")
         print(f"  Total Signals Triggered: {total_bets} / {n_samples} ({total_bets/max(1, n_samples)*100:.1f}%)")
         print(f"  Simulated Win Rate:      {win_rate*100:.2f}% ({wins}/{total_bets})")
         print(f"  Net Simulated PnL:       {total_pnl:+.2f} units")
@@ -130,6 +181,9 @@ def compute_slice_metrics(
     y_prob: np.ndarray,
     pm_prob: np.ndarray,
     edge_threshold: float = 0.05,
+    up_ask: Optional[np.ndarray] = None,
+    down_ask: Optional[np.ndarray] = None,
+    fee_rate: float = 0.0,
 ) -> Dict:
     """Computes comparative ML classification, calibration, and trading metrics for a data slice."""
     n = len(y_true)
@@ -167,7 +221,10 @@ def compute_slice_metrics(
     model_auc = float(roc_auc_score(y_true, y_prob)) if has_both else 0.5
     market_auc = float(roc_auc_score(y_true, pm_prob)) if has_both else 0.5
 
-    edge_res = evaluate_trading_edge(y_true, y_prob, pm_prob, edge_threshold=edge_threshold, verbose=False)
+    edge_res = evaluate_trading_edge(
+        y_true, y_prob, pm_prob, edge_threshold=edge_threshold, verbose=False,
+        up_ask=up_ask, down_ask=down_ask, fee_rate=fee_rate,
+    )
 
     return {
         "samples": n,
@@ -195,6 +252,9 @@ def evaluate_by_seconds_remaining(
     buckets: Optional[List[Dict]] = None,
     edge_threshold: float = 0.05,
     print_report: bool = True,
+    up_ask: Optional[np.ndarray] = None,
+    down_ask: Optional[np.ndarray] = None,
+    fee_rate: float = 0.0,
 ) -> Dict:
     """Evaluates model performance and trading edge segmented by remaining window seconds.
 
@@ -210,6 +270,8 @@ def evaluate_by_seconds_remaining(
     y_prob = np.asarray(y_prob)
     pm_prob_up = np.asarray(pm_prob_up)
     sec = np.asarray(seconds_remaining)
+    up_ask = np.asarray(up_ask) if up_ask is not None else None
+    down_ask = np.asarray(down_ask) if down_ask is not None else None
 
     total_samples = len(y_true)
     bucket_results = []
@@ -226,7 +288,12 @@ def evaluate_by_seconds_remaining(
         sub_prob = y_prob[mask]
         sub_pm = pm_prob_up[mask]
 
-        metrics = compute_slice_metrics(sub_y, sub_prob, sub_pm, edge_threshold=edge_threshold)
+        metrics = compute_slice_metrics(
+            sub_y, sub_prob, sub_pm, edge_threshold=edge_threshold,
+            up_ask=up_ask[mask] if up_ask is not None else None,
+            down_ask=down_ask[mask] if down_ask is not None else None,
+            fee_rate=fee_rate,
+        )
         metrics["name"] = b["name"]
         metrics["min_sec"] = min_s
         metrics["max_sec"] = max_s
@@ -235,7 +302,10 @@ def evaluate_by_seconds_remaining(
         metrics["pct_of_total"] = (metrics["samples"] / max(1, total_samples)) * 100.0
         bucket_results.append(metrics)
 
-    overall_metrics = compute_slice_metrics(y_true, y_prob, pm_prob_up, edge_threshold=edge_threshold)
+    overall_metrics = compute_slice_metrics(
+        y_true, y_prob, pm_prob_up, edge_threshold=edge_threshold,
+        up_ask=up_ask, down_ask=down_ask, fee_rate=fee_rate,
+    )
     overall_metrics["name"] = "OVERALL / FULL WINDOW"
     overall_metrics["pct_of_total"] = 100.0
 
@@ -402,6 +472,15 @@ def _print_segmented_report(report: Dict) -> None:
         print("\n  • Early Window: No samples recorded in test range.")
 
 
+def _load_feature_cols(ckpt_dir: Path, eval_df: "pd.DataFrame") -> List[str]:
+    """Feature list/order saved at training time (feature_cols.json); fall back to FEATURE_COLS."""
+    import json
+    f = ckpt_dir / "feature_cols.json"
+    if f.exists():
+        return json.loads(f.read_text())
+    return [c for c in FEATURE_COLS if c in eval_df.columns]
+
+
 def run_evaluation(
     csv_path: str = "data/dataset/dataset.csv",
     model_type: str = "nn",
@@ -409,6 +488,7 @@ def run_evaluation(
     buckets: Optional[List[Dict]] = None,
     compare_early_late: bool = False,
     test_only: bool = False,
+    fee_rate: float = DEFAULT_TAKER_FEE_RATE,
 ) -> Dict:
     """Executes full evaluation on dataset and displays time-segmented performance."""
     df = load_dataset(csv_path)
@@ -419,6 +499,8 @@ def run_evaluation(
         print(f"Evaluating exclusively on test split ({len(eval_df)} samples, {len(eval_df['slug'].unique())} market windows)...")
     else:
         eval_df = df
+        print("WARNING: evaluating on ALL windows including the training split (in-sample, "
+              "overly optimistic). Use --test-only for honest out-of-sample numbers.")
 
     ckpt_dir = Path("ml/checkpoints")
     scaler_path = ckpt_dir / "scaler.joblib"
@@ -450,10 +532,7 @@ def run_evaluation(
         if not model_path.exists():
             raise FileNotFoundError(f"Model {model_path} not found. Run 'python3 ml/train_baseline.py' first.")
         gbm = lgb.Booster(model_file=str(model_path))
-        feature_cols = [c for c in eval_df.columns if c not in [
-            "timestampMs", "timestampUtc", "slug", "conditionId", "sequence",
-            "target", "label", "windowLabelRule", "windowStartPrice", "windowEndPrice"
-        ]]
+        feature_cols = _load_feature_cols(ckpt_dir, eval_df)
         X = eval_df[feature_cols].values.astype(np.float32)
         X_scaled = scaler.transform(X)
         y_prob = gbm.predict(X_scaled)
@@ -464,10 +543,7 @@ def run_evaluation(
         if not model_path.exists():
             raise FileNotFoundError(f"Model {model_path} not found. Run 'python3 ml/train_baseline.py' first.")
         model = joblib.load(model_path)
-        feature_cols = [c for c in eval_df.columns if c not in [
-            "timestampMs", "timestampUtc", "slug", "conditionId", "sequence",
-            "target", "label", "windowLabelRule", "windowStartPrice", "windowEndPrice"
-        ]]
+        feature_cols = _load_feature_cols(ckpt_dir, eval_df)
         X = eval_df[feature_cols].values.astype(np.float32)
         X_scaled = scaler.transform(X)
         y_prob = model.predict_proba(X_scaled)[:, 1]
@@ -485,7 +561,8 @@ def run_evaluation(
         eval_buckets = DEFAULT_TIME_BUCKETS
 
     # Run overall trading edge summary
-    evaluate_trading_edge(y_true, y_prob, pm_prob_up, edge_threshold=edge_threshold, verbose=True)
+    tk = trading_kwargs(eval_df, fee_rate=fee_rate)
+    evaluate_trading_edge(y_true, y_prob, pm_prob_up, edge_threshold=edge_threshold, verbose=True, **tk)
 
     # Run time-segmented evaluation
     return evaluate_by_seconds_remaining(
@@ -496,6 +573,7 @@ def run_evaluation(
         buckets=eval_buckets,
         edge_threshold=edge_threshold,
         print_report=True,
+        **tk,
     )
 
 
@@ -522,6 +600,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Evaluate strictly on the chronological test split instead of the entire dataset",
     )
+    parser.add_argument(
+        "--fee-rate",
+        type=float,
+        default=DEFAULT_TAKER_FEE_RATE,
+        help="Polymarket taker fee coefficient (fee = rate*p*(1-p) per share). Verify current value.",
+    )
     args = parser.parse_args()
 
     parsed_buckets = parse_bucket_string(args.buckets) if args.buckets else None
@@ -533,4 +617,5 @@ if __name__ == "__main__":
         buckets=parsed_buckets,
         compare_early_late=args.compare_early_late,
         test_only=args.test_only,
+        fee_rate=args.fee_rate,
     )

@@ -13,7 +13,7 @@ import torch.nn as nn
 from sklearn.metrics import accuracy_score, brier_score_loss, roc_auc_score
 
 from dataset import create_dataloaders, prepare_ml_data
-from evaluate import evaluate_by_seconds_remaining
+from evaluate import evaluate_by_seconds_remaining, trading_kwargs
 from models import PolymarketMLP
 
 
@@ -61,7 +61,7 @@ def evaluate_model(
 def train_neural_network(
     csv_path: str = "data/dataset/dataset.csv",
     epochs: int = 50,
-    batch_size: int = 64,
+    batch_size: int = 2048,
     lr: float = 1e-3,
     hidden_dim: int = 128,
     dropout: float = 0.25,
@@ -221,14 +221,14 @@ def train_neural_network(
         pm_eval = df_eval["pmImpliedProbUp"].values if "pmImpliedProbUp" in df_eval.columns else np.full_like(y_eval, 0.5)
 
         print(f"\n[PyTorch MLP] Time-Segmented {split_name} Evaluation:")
-        evaluate_by_seconds_remaining(y_eval, y_prob, pm_eval, sec_eval)
+        evaluate_by_seconds_remaining(y_eval, y_prob, pm_eval, sec_eval, **trading_kwargs(df_eval))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train Neural Network for Polymarket Up/Down 5m.")
     parser.add_argument("--csv", type=str, default="data/dataset/dataset.csv")
     parser.add_argument("--epochs", type=int, default=40)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=2048)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument(
